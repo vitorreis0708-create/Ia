@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Visor AR</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#02070d;color:#7fe9ff;font-family:monospace}
+canvas{position:fixed;inset:0;width:100%;height:100%}
+#inicio{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:24px;text-align:center;background:#02070d;z-index:2}
+button{font:inherit;color:#7fe9ff;background:rgba(0,30,45,.75);border:1px solid #7fe9ff;border-radius:8px;padding:12px}
+#barra{position:fixed;left:0;right:0;bottom:calc(8px + env(safe-area-inset-bottom));display:none;justify-content:center;gap:6px;flex-wrap:wrap;z-index:1}
+</style>
+</head>
+<body>
+<canvas id="tela"></canvas>
+<div id="inicio">
+  <h1>VISOR AR</h1>
+  <p id="aviso">Permita o uso da câmera e do microfone.</p>
+  <button id="ligar">INICIAR SISTEMA</button>
+</div>
+<div id="barra">
+  <button id="bVoz">🎙️ Voz</button>
+  <button id="bScan">🎯 Scanner</button>
+  <button id="bLuz">🔦 Lanterna</button>
+  <button id="bOculos">🥽 Óculos</button>
+</div>
+<video id="video" playsinline muted hidden></video>
+<script>
+const $ = id => document.getElementById(id);
+const tela = $('tela'), ctx = tela.getContext('2d'), video = $('video');
+const nomes = {person:'pessoa',bicycle:'bicicleta',car:'carro',motorcycle:'moto',bus:'ônibus',truck:'caminhão',
+'traffic light':'semáforo',dog:'cachorro',cat:'gato',bird:'pássaro',backpack:'mochila',umbrella:'guarda-chuva',
+handbag:'bolsa',bottle:'garrafa',cup:'copo',fork:'garfo',knife:'faca',spoon:'colher',bowl:'tigela',banana:'banana',
+apple:'maçã',chair:'cadeira',couch:'sofá','potted plant':'planta',bed:'cama','dining table':'mesa',tv:'TV',
+laptop:'notebook',mouse:'mouse',remote:'controle',keyboard:'teclado','cell phone':'celular',book:'livro',
+clock:'relógio',scissors:'tesoura',refrigerator:'geladeira',sink:'pia',toothbrush:'escova de dentes'};
+let objetos = [], scanner = true, oculos = false, rumo = null, bateria = null;
+let modelo = null, estado = 'Carregando scanner...', mensagem = '', fimMensagem = 0, faixa = null, luz = false;
+
+function dizer(texto){
+  mensagem = texto; fimMensagem = Date.now() + 5000;
+  if(!window.speechSynthesis) return;
+  speechSynthesis.cancel();
+  const f = new SpeechSynthesisUtterance(texto); f.lang = 'pt-BR';
+  speechSynthesis.speak(f);
+}
+const carregar = src => new Promise((ok, erro) => {
+  const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = erro; document.head.appendChild(s);
+});
+
+$('ligar').onclick = async () => {
+  try{
+    const fluxo = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280}},audio:false});
+    video.srcObject = fluxo; faixa = fluxo.getVideoTracks()[0];
+    await video.play();
+  }catch(e){
+    $('aviso').textContent = 'Não consegui abrir a câmera. Abra por um link https e permita o acesso. (' + e.name + ')';
+    return;
+  }
+  $('inicio').style.display = 'none'; $('barra').style.display = 'flex';
+  dizer('Sistema online. Olá, Vitor.');
+  document.documentElement.requestFullscreen?.().catch(()=>{});
+  navigator.wakeLock?.request('screen').catch(()=>{});
+  navigator.getBattery?.().then(b => bateria = b);
+  addEventListener('deviceorientationabsolute', bussola);
+  desenhar();
+  try{
+    await carregar('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js');
+    await carregar('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
+    modelo = await cocoSsd.load({base:'lite_mobilenet_v2'});
+    estado = ''; detectar();
+  }catch(e){ estado = 'Scanner indisponível (verifique a internet)'; }
+};
+
+async function detectar(){
+  if(scanner && !document.hidden){
+    try{ objetos = await modelo.detect(video, 8, 0.55); }catch(e){}
+  }
+  setTimeout(detectar, 200);
+}
+
+// direção para onde a câmera traseira aponta
+function bussola(e){
+  if(e.alpha === null) return;
+  const r = Math.PI/180, a = e.alpha*r, b = e.beta*r, g = e.gamma*r;
+  const x = -Math.cos(a)*Math.sin(g) - Math.sin(a)*Math.sin(b)*Math.cos(g);
+  const y = -Math.sin(a)*Math.sin(g) + Math.cos(a)*Math.sin(b)*Math.cos(g);
+  rumo = (Math.atan2(x, y)/r + 360) % 360;
+}
+
+function visao(x0, w, h){
+  ctx.save();
+  ctx.beginPath(); ctx.rect(x0,0,w,h); ctx.clip(); ctx.translate(x0,0);
+  const vw = video.videoWidth || 1, vh = video.videoHeight || 1;
+  const k = Math.max(w/vw, h/vh), dx = (w-vw*k)/2, dy = (h-vh*k)/2;
+  ctx.drawImage(video, dx, dy, vw*k, vh*k);
+  ctx.strokeStyle = ctx.fillStyle = '#7fe9ff'; ctx.lineWidth = 2;
+  ctx.shadowColor = '#000'; ctx.shadowBlur = 4; ctx.font = '13px monospace';
+
+  if(scanner) for(const o of objetos){
+    const [bx,by,bw,bh] = o.bbox, x = dx+bx*k, y = dy+by*k, L = bw*k, A = bh*k, c = Math.min(L,A)/4;
+    ctx.beginPath();
+    for(const [px,py,sx,sy] of [[x,y,1,1],[x+L,y,-1,1],[x,y+A,1,-1],[x+L,y+A,-1,-1]]){
+      ctx.moveTo(px+c*sx,py); ctx.lineTo(px,py); ctx.lineTo(px,py+c*sy);
+    }
+    ctx.stroke();
+    ctx.fillText((nomes[o.class]||o.class).toUpperCase()+' '+Math.round(o.score*100)+'%', x+4, Math.max(y-6,12));
+  }
+
+  const cx = w/2, cy = h/2, t = Date.now()/1000;
+  for(let i=0;i<3;i++){ ctx.beginPath(); ctx.arc(cx,cy,26,t+i*2.09,t+i*2.09+1.2); ctx.stroke(); }
+  ctx.fillRect(cx-1,cy-1,3,3);
+
+  const agora = new Date();
+  ctx.textAlign = 'left';
+  ctx.fillText(agora.toLocaleTimeString('pt-BR'), 12, 28);
+  ctx.fillText(agora.toLocaleDateString('pt-BR'), 12, 46);
+  ctx.textAlign = 'right';
+  if(bateria) ctx.fillText('BAT '+Math.round(bateria.level*100)+'%', w-12, 28);
+  ctx.fillText(scanner ? 'ALVOS '+objetos.length : 'SCANNER OFF', w-12, 46);
+  ctx.textAlign = 'center';
+  if(rumo !== null){
+    const pontos = ['N','NE','L','SE','S','SO','O','NO'];
+    ctx.fillText(pontos[Math.round(rumo/45)%8]+' '+Math.round(rumo)%360+'°', cx, 70);
+  }
+  if(estado) ctx.fillText(estado, cx, cy+60);
+  if(Date.now() < fimMensagem) ctx.fillText(mensagem, cx, h*0.72, w-24);
+  ctx.restore();
+}
+
+function desenhar(){
+  const d = devicePixelRatio || 1, W = innerWidth, H = innerHeight;
+  if(tela.width !== Math.round(W*d) || tela.height !== Math.round(H*d)){ tela.width = W*d; tela.height = H*d; }
+  ctx.setTransform(d,0,0,d,0,0);
+  if(oculos){ visao(0,W/2,H); visao(W/2,W/2,H); } else visao(0,W,H);
+  requestAnimationFrame(desenhar);
+}
+
+function descrever(){
+  if(!modelo || !scanner) return dizer('O scanner não está ativo.');
+  if(!objetos.length) return dizer('Não identifiquei nada.');
+  const n = {};
+  for(const o of objetos){ const nome = nomes[o.class]||o.class; n[nome] = (n[nome]||0)+1; }
+  dizer('Detectado: ' + Object.entries(n).map(([k,v]) => v+' '+k).join(', '));
+}
+
+async function lanterna(ligar){
+  try{ await faixa.applyConstraints({advanced:[{torch:ligar}]}); luz = ligar; }
+  catch(e){ dizer('Lanterna não disponível neste aparelho.'); }
+}
+
+function comando(f){
+  if(f.includes('hora')) dizer('Agora são ' + new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}));
+  else if(f.includes('vendo') || f.includes('analisar')) descrever();
+  else if(f.includes('bateria')) dizer(bateria ? 'Bateria em '+Math.round(bateria.level*100)+' por cento' : 'Não consigo ler a bateria.');
+  else if(f.includes('lanterna')) lanterna(!/deslig|apag/.test(f));
+  else if(f.includes('scanner')){ scanner = !/deslig/.test(f); dizer(scanner?'Scanner ligado':'Scanner desligado'); }
+  else if(f.includes('pesquis')){
+    const q = f.split(/pesquisar?|pesquise/)[1]?.trim();
+    if(q) location.href = 'https://www.google.com/search?q=' + encodeURIComponent(q);
+  }
+  else dizer('Não entendi: ' + f);
+}
+
+$('bVoz').onclick = () => {
+  const R = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if(!R) return dizer('Este navegador não tem comando de voz. Use o Chrome.');
+  speechSynthesis?.cancel();
+  const r = new R(); r.lang = 'pt-BR';
+  r.onresult = e => comando(e.results[0][0].transcript.toLowerCase());
+  r.onerror = () => dizer('Não consegui ouvir.');
+  r.start();
+  mensagem = 'Ouvindo...'; fimMensagem = Date.now() + 5000;
+};
+$('bScan').onclick = () => scanner = !scanner;
+$('bLuz').onclick = () => lanterna(!luz);
+$('bOculos').onclick = () => { oculos = !oculos; if(oculos) screen.orientation?.lock?.('landscape').catch(()=>{}); else screen.orientation?.unlock?.(); };
+</script>
+</body>
+</html>
